@@ -71,42 +71,44 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType& key,
   //TODO : Your code here
   (void)txn;
 
-  auto FindLeafPage = [this](const KeyType &key) -> page_id_t {
-    ReadPageGuard header_guard = bpm_ -> FetchPageRead(header_page_id_);
-    auto root_header_page = header_guard.template As<BPlusTreeHeaderPage>();
-    auto current = root_header_page -> root_page_id_;
+  auto header_guard = bpm_ -> FetchPageRead(header_page_id_);
+  auto root_header_page = header_guard.template As<BPlusTreeHeaderPage>();
+  auto current_page_id = root_header_page -> root_page_id_;
 
-    if (current == INVALID_PAGE_ID) return INVALID_PAGE_ID;
+  if (current_page_id == INVALID_PAGE_ID) return false;
 
-    while (true)
-    {
-      auto guard = bpm_->FetchPageRead(current);
-      if (const auto page = guard.As<BPlusTreePage>(); page->IsLeafPage())
-      {
-        return current;
+  auto current_guard = bpm_->FetchPageRead(current_page_id);
+
+  header_guard.Drop();    //release header
+
+  while (true) {
+    auto current_page = current_guard.template As<BPlusTreePage>();
+
+    //If is leaf, directly find under guard
+    if (current_page->IsLeafPage()) {
+      auto leaf_page = current_guard.template As<LeafPage>();
+
+      int index = BinaryFind(leaf_page, key);
+      if (index >= 0 && comparator_(leaf_page->KeyAt(index), key) == 0) {
+        result->push_back(leaf_page->ValueAt(index));
+        return true;
       }
 
-      auto internal = guard.As<InternalPage>();
-      current = internal->ValueAt(BinaryFind(internal, key));
+      return false;
     }
-  };
 
-  auto leaf_page_id = FindLeafPage(key);
-  if (leaf_page_id == INVALID_PAGE_ID)
-  {
-    return false;
+    // internal page
+    auto internal_page = current_guard.template As<InternalPage>();
+    int child_index = BinaryFind(internal_page, key);
+    page_id_t child_page_id = internal_page->ValueAt(child_index);
+
+    // get child read guard first，then release parent read guard
+    auto child_guard = bpm_->FetchPageRead(child_page_id);
+
+    current_guard.Drop();
+    current_guard = std::move(child_guard);
   }
 
-  auto leaf_guard = bpm_->FetchPageRead(leaf_page_id);
-  auto leaf_page = leaf_guard.template As<LeafPage>();
-
-  if (int index = BinaryFind(leaf_page, key);
-      index >= 0 && comparator_(leaf_page->KeyAt(index), key) == 0)
-  {
-    result->push_back(leaf_page->ValueAt(index));
-    return true;
-  }
-  return false;
 }
 
 /*****************************************************************************
@@ -191,6 +193,19 @@ auto BPLUSTREE_TYPE::FindLeafForInsert(const KeyType &key, Context *ctx) ->page_
     ctx->write_set_.push_back(std::move(guard));
     auto page = ctx->write_set_.back().template AsMut<BPlusTreePage>();
 
+    //if is n not header and insert op is safe -> release all ansester
+    if (!ctx->IsRootPage(current) && page->GetSize() < page->GetMaxSize()) {
+      while (ctx->write_set_.size() > 1) {
+        ctx->write_set_.front().Drop();
+        ctx->write_set_.pop_front();
+      }
+
+      if (ctx->header_page_.has_value()) {
+        ctx->header_page_->Drop();
+        ctx->header_page_ = std::nullopt;
+      }
+    }
+
     if (page->IsLeafPage()) {
       return current;
     }
@@ -205,10 +220,6 @@ auto BPLUSTREE_TYPE::InsertIntoLeafPage(LeafPage *leaf_page, const KeyType &key,
 {
   int size = leaf_page->GetSize();
   int index = BinaryFind(leaf_page, key);
-  // if (index >= 0 && comparator_(leaf_page->KeyAt(index), key) == 0)
-  // {
-  //   return false;
-  // }
 
   int pos = index + 1;
   for (int i = size - 1; i >= pos; i--)
@@ -401,6 +412,11 @@ void BPLUSTREE_TYPE::Remove(const KeyType& key, Transaction* txn)
   }
   leaf_page->SetSize(--leaf_size);
 
+  if (ctx.IsRootPage(leaf_page_id)) {
+    HandleUnderflow(&ctx, leaf_page_id);
+    return;
+  }
+
   if (leaf_size < leaf_page->GetMinSize())
   {
     HandleUnderflow(&ctx, leaf_page_id);
@@ -417,7 +433,20 @@ auto BPLUSTREE_TYPE::FindLeafForRemove(const KeyType &key, Context *ctx) -> page
     ctx->write_set_.push_back(std::move(guard));
     auto page = ctx->write_set_.back().template AsMut<BPlusTreePage>();
 
-    if (page->IsLeafPage()) {
+    if (!ctx->IsRootPage(current) && page->GetSize() > page->GetMinSize()) {
+      while (ctx->write_set_.size() > 1) {
+        ctx->write_set_.front().Drop();
+        ctx->write_set_.pop_front();
+      }
+
+      if (ctx->header_page_.has_value()) {
+        ctx->header_page_->Drop();
+        ctx->header_page_ = std::nullopt;
+      }
+    }
+
+    if (page->IsLeafPage())
+    {
       return current;
     }
 
@@ -440,10 +469,12 @@ void BPLUSTREE_TYPE::HandleUnderflow(Context *ctx, page_id_t current_page_id)
     auto root_page = ctx->write_set_.back().template AsMut<BPlusTreePage>();
     auto header = ctx->header_page_->template AsMut<BPlusTreeHeaderPage>();
 
-    if (root_page->IsLeafPage()) {
+    if (root_page->IsLeafPage())
+    {
       auto root_leaf = ctx->write_set_.back().template AsMut<LeafPage>();
 
-      if (root_leaf->GetSize() == 0) {
+      if (root_leaf->GetSize() == 0)
+      {
         header->root_page_id_ = INVALID_PAGE_ID;
         ctx->root_page_id_ = INVALID_PAGE_ID;
       }
@@ -451,7 +482,8 @@ void BPLUSTREE_TYPE::HandleUnderflow(Context *ctx, page_id_t current_page_id)
     }
 
     auto root_internal = ctx->write_set_.back().template AsMut<InternalPage>();
-    if (root_internal->GetSize() == 1) {
+    if (root_internal->GetSize() == 1)
+    {
       page_id_t new_root_id = root_internal->ValueAt(0);
       header->root_page_id_ = new_root_id;
       ctx->root_page_id_ = new_root_id;
@@ -514,7 +546,8 @@ void BPLUSTREE_TYPE::HandleUnderflow(Context *ctx, page_id_t current_page_id)
         parent_page->SetKeyAt(child_idx, borrow_key);
         left_leaf_page->SetSize(left_size - 1);
 
-        for (int i = leaf_size - 1; i >= 0; --i) {
+        for (int i = leaf_size - 1; i >= 0; --i)
+        {
           leaf_page->SetAt(i + 1, leaf_page->KeyAt(i), leaf_page->ValueAt(i));
         }
         leaf_page->SetAt(0, borrow_key, borrow_val);
@@ -548,7 +581,8 @@ void BPLUSTREE_TYPE::HandleUnderflow(Context *ctx, page_id_t current_page_id)
       }
       parent_page->SetSize(parent_page->GetSize() - 1);
 
-      if (ctx->IsRootPage(parent_page_id) || parent_page->GetSize() < parent_page->GetMinSize()) {
+      if (ctx->IsRootPage(parent_page_id) || parent_page->GetSize() < parent_page->GetMinSize())
+      {
         ctx->write_set_.pop_back();
         HandleUnderflow(ctx, parent_page_id);
       }
@@ -580,7 +614,8 @@ void BPLUSTREE_TYPE::HandleUnderflow(Context *ctx, page_id_t current_page_id)
       }
       parent_page->SetSize(parent_page->GetSize() - 1);
 
-      if (ctx->IsRootPage(parent_page_id) || parent_page->GetSize() < parent_page->GetMinSize()) {
+      if (ctx->IsRootPage(parent_page_id) || parent_page->GetSize() < parent_page->GetMinSize())
+      {
         ctx->write_set_.pop_back();
         HandleUnderflow(ctx, parent_page_id);
       }
